@@ -185,14 +185,12 @@ The file `.github/pull_request_template.md` defines the structure that every PR 
 
 After Claude completes its review, the developer fills in:
 
-```markdown
 | Metric | Value |
 |--------|-------|
 | Expected findings detected | 3/4 |
 | False positives | 1 |
 | Missed findings | 1 |
 | Unexpected valuable findings | 2 |
-```
 
 This creates a structured record of Claude's review quality, which informs future CLAUDE.md rule improvements.
 
