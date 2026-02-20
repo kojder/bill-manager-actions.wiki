@@ -35,7 +35,9 @@ Each workflow explicitly declares which tools Claude can use via `--allowedTools
 
 | Tool | CI Review | Interactive | Pattern Police |
 |------|:---------:|:-----------:|:--------------:|
-| `Read` | — | Yes | — |
+| `Glob` | Yes | Yes | — |
+| `Grep` | Yes | Yes | — |
+| `Read` | Yes (limited) | Yes | — |
 | `Write` | Yes | Yes | Yes |
 | `Edit` | — | Yes | — |
 | `Bash(gh pr view:*)` | Yes | Yes | Yes |
@@ -49,12 +51,14 @@ Each workflow explicitly declares which tools Claude can use via `--allowedTools
 | `Bash(./mvnw checkstyle:check)` | — | Yes | — |
 | `Bash(./mvnw test)` | — | Yes | — |
 | `Bash(./mvnw test -Dtest:*)` | — | Yes | — |
-| `Bash(mkdir -p reports)` | Yes | — | Yes |
+| `Bash(./mvnw spotless:check)` | — | Yes | — |
+| `Bash(./mvnw spotless:apply)` | — | Yes | — |
+| `Bash(mkdir -p reports)` | — | — | Yes |
 | `mcp__github_inline_comment__*` | Yes | Yes | — |
 
 **Key observations:**
 
-- **CI Review** has no `Read` or `Edit` — it cannot read arbitrary files or modify source code. It can only write to the `reports/` directory and post comments.
+- **CI Review** has `Glob`, `Grep`, and `Read` for contextual code analysis (interfaces, callers, test counterparts) but no `Edit` — it cannot modify source code. Read access is governed by the prompt's token budget rules (max 5 files beyond the diff). It uses `Write` tool for report creation (auto-creates directories). It can post comments via `gh pr comment` and inline comments via MCP.
 - **Interactive Claude** has the broadest tool set — it can read, write, edit files, run tests, and interact with Git history. This is appropriate because it's developer-initiated.
 - **Pattern Police** is the most restricted — it can only read the PR diff, view PR metadata, and write a report. No commenting, no file reading, no builds.
 
@@ -186,6 +190,13 @@ Regardless of which workflow is running, Claude **cannot**:
 | Work across multiple repositories | Single-repo checkout only |
 | Access external APIs or services | No network tools in whitelist |
 | Push commits (in CI review and Pattern Police) | No `git push` in allowed tools |
+| Review PRs that modify workflow files | Workflow file validation requires matching `master` |
+
+### Workflow File Validation
+
+Claude Code Action enforces that the workflow file invoking it (`ci.yml`) must be identical on the PR branch and the default branch. This prevents malicious PRs from modifying the review workflow to bypass security controls.
+
+**Impact:** PRs that legitimately modify `ci.yml` (e.g., adding CI steps) will fail the `claude-review` job. The workaround is merging with `gh pr merge <N> --squash --admin`.
 
 ---
 
@@ -196,6 +207,7 @@ Regardless of which workflow is running, Claude **cannot**:
 - [Claude Code Review Job](05-Claude-Code-Review-Job) — Tool restrictions for the review job
 - [Interactive Claude Assistant](07-Interactive-Claude-Assistant) — Broader tool access explained
 - [Pattern Police](08-Pattern-Police) — Minimal read-only permissions
+- [Troubleshooting and Lessons Learned](13-Troubleshooting-and-Lessons-Learned) — Fork PR secrets, bot rejection, workflow validation workarounds
 
 ---
 

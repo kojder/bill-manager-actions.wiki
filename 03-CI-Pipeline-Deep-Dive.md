@@ -71,7 +71,7 @@ graph TD
 | Job | Name | Purpose |
 |-----|------|---------|
 | 1 | `enrich-description` | Extract task number from branch name, parse `ai/tasks.md`, inject context into PR body |
-| 2 | `checkstyle` | Run `./mvnw checkstyle:check` — Google Java Style enforcement |
+| 2 | `checkstyle` | Run Spotless (formatting) + Checkstyle (code rules) — Google Java Style enforcement |
 | 3 | `test` | Run `./mvnw test` — JUnit 5 unit tests |
 | 4 | `claude-review` | Automated AI code review with structured report |
 | 5 | `cleanup-label` | Remove the `rerun` label after pipeline completes |
@@ -214,14 +214,15 @@ For the full enrichment algorithm, see [PR Enrichment and Task Workflow](06-PR-E
 
 ### Job 2: checkstyle
 
-**Purpose:** Enforce Google Java Style via Checkstyle.
+**Purpose:** Enforce code formatting (Spotless) and Google Java Style (Checkstyle).
 
 **Steps:**
 1. **Checkout** repository
 2. **Set up JDK 17** (Temurin distribution, Maven cache enabled)
-3. **Run Checkstyle** — `./mvnw checkstyle:check`
+3. **Check formatting (Spotless)** — `./mvnw spotless:check` (Google Java Format, 2-space indent)
+4. **Run Checkstyle** — `./mvnw checkstyle:check`
 
-**Blocking behavior:** If any Checkstyle violation is found, the job fails and the pipeline stops. Tests and Claude review will not run.
+**Blocking behavior:** If any Spotless or Checkstyle violation is found, the job fails and the pipeline stops. Tests and Claude review will not run.
 
 For the full Checkstyle configuration, see [Checkstyle Configuration](10-Checkstyle-Configuration).
 
@@ -250,8 +251,11 @@ For the full Checkstyle configuration, see [Checkstyle Configuration](10-Checkst
 3. **Upload report** — Saves the structured review report as a GitHub Actions artifact
 
 **Key configuration:**
-- Allowed tools: inline comments, `gh pr` commands, `Write` (for reports), `mkdir`
+- Allowed tools: `Glob`, `Grep`, `Read`, inline comments, `gh pr` commands, `Write` (for reports)
+- Claude may read related files (interfaces, callers) beyond the diff — max 5 extra file reads
 - Claude cannot modify source code — only writes to `reports/`
+- `--max-turns 20` limits token consumption per review
+- `use_sticky_comment: true` — edits a single comment instead of posting new ones on each push
 - Uses `CLAUDE_CODE_OAUTH_TOKEN` secret for authentication
 
 For the full review prompt and report format, see [Claude Code Review Job](05-Claude-Code-Review-Job).
@@ -283,6 +287,12 @@ For the full review prompt and report format, see [Claude Code Review Job](05-Cl
 
 **Design principle:** Each quality gate must pass before the next one runs. There's no point in running an AI code review on code that doesn't compile or has failing tests.
 
+### Workflow File Validation (Expected Failure)
+
+Claude Code Action validates that `ci.yml` on the PR branch matches the version on `master`. PRs that modify `ci.yml` will **always fail** the `claude-review` job with a workflow validation error. This is a security feature, not a bug.
+
+**Workaround:** Merge with `gh pr merge <N> --squash --admin`. After merge, subsequent PRs pass because `master` now has the updated workflow.
+
 ---
 
 ## Permissions Summary
@@ -307,9 +317,10 @@ For the full review prompt and report format, see [Claude Code Review Job](05-Cl
 - [PR Enrichment and Task Workflow](06-PR-Enrichment-and-Task-Workflow) — How the enrich-description job works
 - [Checkstyle Configuration](10-Checkstyle-Configuration) — What the checkstyle job enforces
 - [Security and Permissions](09-Security-and-Permissions) — Tool restrictions and permissions explained
+- [Troubleshooting and Lessons Learned](13-Troubleshooting-and-Lessons-Learned) — Common pipeline problems (`always()` pattern, workflow validation, shell interpolation)
 
 ---
 
-*Last updated: 2026-02-19*
+*Last updated: 2026-02-20*
 
 *Sources: `.github/workflows/ci.yml` (complete file), `CLAUDE.md` (pipeline diagram)*

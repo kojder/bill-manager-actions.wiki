@@ -34,6 +34,8 @@ This means Claude only reviews code that:
 
 This is intentional — there's no point in AI review of code that doesn't compile or has failing tests.
 
+**Known limitation:** Claude Code Action validates that the workflow file (`ci.yml`) on the PR branch is identical to the version on `master`. PRs that modify `ci.yml` will always fail this job. Workaround: merge with `--admin` flag. See [CI Pipeline Deep Dive — Workflow File Validation](03-CI-Pipeline-Deep-Dive#workflow-file-validation-expected-failure).
+
 ---
 
 ## Prompt Anatomy
@@ -56,12 +58,27 @@ Claude receives the repository name and PR number as structured input.
 You are a Senior Java Developer reviewing this Pull Request.
 ```
 
-### Pre-Review Instructions
+### Token Budget Rules
 
 ```
-IMPORTANT: Before reviewing code, read the PR description using `gh pr view`.
-The "Task Reference" section contains the task context from ./ai/tasks.md,
-including expected review points. Use this as additional review guidance.
+- Use `gh pr diff` as your PRIMARY source of changes
+- Use `Read` tool for file contents — NEVER use `gh api` to read files
+- Use `Write` tool to create report files — it auto-creates directories, no `mkdir` needed
+- You MAY read related files (interfaces, parent classes, callers, test counterparts)
+  when needed to verify correctness — keep it targeted (max 5 extra file reads)
+- Use `Grep`/`Glob` to find related code — this is cheaper than reading full files
+- Do NOT read unrelated files (README, wiki/, build configs not in the diff)
+```
+
+These rules minimize token usage by directing Claude to use the diff as primary input and limiting extra file reads.
+
+### Context Gathering (ordered)
+
+```
+1. Run `gh pr view` to read PR description and task context
+2. Run `gh pr diff` to get the full diff
+3. Read CLAUDE.md for review rules (this file is always relevant)
+4. Only then use `Read` for specific files if the diff alone is insufficient
 ```
 
 This tells Claude to read the enriched PR description before starting the review, ensuring it knows what the PR is supposed to accomplish and what findings are expected.
@@ -90,11 +107,13 @@ The prompt defines a 4-step workflow:
 3. **PR Summary** — Post a top-level PR comment with overall assessment
 4. **Structured Report** — Write a markdown report to `reports/pr-{N}-review.md`
 
-### Safety Constraint
+### Safety Constraints
 
 ```
-Rules:
-- Do NOT modify any source files. Only write the report file under reports/.
+## Safety
+- Do NOT modify any source files — only write the report under reports/
+- Do NOT run build, test, or formatting commands
+- Do NOT push or commit changes
 ```
 
 ---
@@ -239,25 +258,32 @@ The claude-review job has a strict `allowedTools` whitelist:
 
 ```yaml
 claude_args: |
-  --allowedTools "mcp__github_inline_comment__create_inline_comment,
+  --max-turns 20
+  --allowedTools "Glob,Grep,Read,
+                  mcp__github_inline_comment__create_inline_comment,
                   Bash(gh pr comment:*),
                   Bash(gh pr diff:*),
                   Bash(gh pr view:*),
-                  Write,
-                  Bash(mkdir -p reports)"
+                  Write"
 ```
 
 | Tool | Purpose |
 |------|---------|
+| `Glob` | Find files by pattern (e.g., locate interfaces, test counterparts) |
+| `Grep` | Search code patterns (e.g., find callers of a changed method) |
+| `Read` | Read full file content (limited by token budget — max 5 files beyond diff) |
 | `mcp__github_inline_comment__create_inline_comment` | Post inline comments on specific PR lines |
 | `Bash(gh pr comment:*)` | Post top-level PR comments |
 | `Bash(gh pr diff:*)` | Read the PR diff |
 | `Bash(gh pr view:*)` | Read PR metadata and description |
 | `Write` | Write the structured report file |
-| `Bash(mkdir -p reports)` | Create the reports directory |
+
+Additional configuration:
+- `--max-turns 20` — limits the number of agentic turns to control token consumption
+- `use_sticky_comment: true` — edits a single PR comment instead of posting new ones on each push
 
 **What Claude CANNOT do in this job:**
-- Read or write arbitrary files (no `Read`, no `Edit`)
+- Edit source files (no `Edit` tool)
 - Run tests or checkstyle
 - Execute arbitrary bash commands
 - Push code or modify branches
@@ -272,9 +298,10 @@ For a full comparison of tool restrictions across all workflows, see [Security a
 - [CLAUDE.MD as Review Brain](04-CLAUDE-MD-as-Review-Brain) — The rules that guide the review
 - [PR Enrichment and Task Workflow](06-PR-Enrichment-and-Task-Workflow) — How task context reaches the review
 - [Security and Permissions](09-Security-and-Permissions) — Tool restrictions explained
+- [Troubleshooting and Lessons Learned](13-Troubleshooting-and-Lessons-Learned) — Token overflow, tool permission denials, missing search tools
 
 ---
 
-*Last updated: 2026-02-19*
+*Last updated: 2026-02-20*
 
 *Sources: `.github/workflows/ci.yml` (lines 176–245), `CLAUDE.md` (Review Scope), `ai/tasks.md` (expected review points examples)*
