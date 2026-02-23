@@ -44,24 +44,34 @@ com.example.bill_manager/
 │   ├── BillAnalysisServiceImpl.java # ChatClient, structured output, retry
 │   └── BillAnalysisException.java   # Custom exception with ErrorCode enum
 │
-├── upload/                          # Upload, validation, preprocessing
+├── health/                          # Health check endpoint
+│   ├── HealthController.java        # GET /api/health (liveness probe)
+│   └── HealthResponse.java          # Simple Record
+│
+├── upload/                          # Upload, validation, preprocessing, PDF conversion
 │   ├── BillUploadController.java    # REST endpoints (POST upload, GET by id)
-│   ├── BillResultStore.java         # In-memory storage (ConcurrentHashMap)
-│   ├── FileValidationService.java   # Interface
+│   ├── BillResultStore.java         # Interface for result storage
+│   ├── InMemoryResultStore.java     # @Component, ConcurrentHashMap implementation
+│   ├── FileValidationService.java   # Interface (validateFile returns detected MIME)
 │   ├── FileValidationServiceImpl.java # MIME magic bytes, size, filename
 │   ├── FileValidationException.java # Custom exception with ErrorCode enum
 │   ├── ImagePreprocessingService.java    # Interface
 │   ├── ImagePreprocessingServiceImpl.java # Resize, EXIF strip
-│   └── ImagePreprocessingException.java  # Custom exception with ErrorCode enum
+│   ├── ImagePreprocessingException.java  # Custom exception with ErrorCode enum
+│   ├── ImageWriteUtils.java         # Package-private JPEG/PNG write utility (DRY)
+│   ├── PdfConversionService.java    # Interface (PDF pages → JPEG images)
+│   ├── PdfConversionServiceImpl.java # Apache PDFBox page rendering
+│   └── PdfConversionException.java  # Custom exception with ErrorCode enum
 │
 ├── dto/                             # Data Transfer Objects (Java Records)
-│   ├── BillAnalysisResult.java      # LLM response: merchant, items, total
+│   ├── BillAnalysisResult.java      # LLM response: merchant, items, total, categories
 │   ├── BillAnalysisResponse.java    # API response: id, filename, analysis
 │   ├── LineItem.java                # Single item: name, qty, price
+│   ├── PurchaseCategory.java        # Enum: 10 categories with @JsonValue/@JsonCreator
 │   └── ErrorResponse.java          # Error: code, message, timestamp
 │
 └── exception/                       # Global error handling
-    ├── GlobalExceptionHandler.java  # @ControllerAdvice for 9 exception types
+    ├── GlobalExceptionHandler.java  # @ControllerAdvice with SLF4J logging
     └── AnalysisNotFoundException.java
 ```
 
@@ -69,6 +79,7 @@ Each package maps to a path-specific review rule set in CLAUDE.md:
 - `config/` → Config Module rules (secrets, env separation)
 - `upload/` → Upload Module rules (MIME validation, path traversal)
 - `ai/` → AI Module rules (timeout, retry, structured output)
+- `health/` → no path-specific rules (simple liveness probe)
 
 ---
 
@@ -76,16 +87,23 @@ Each package maps to a path-specific review rule set in CLAUDE.md:
 
 ```mermaid
 graph TD
-    UPLOAD["POST /api/bills/upload<br/><i>multipart/form-data</i>"] --> VALIDATE["FileValidationService"]
-    VALIDATE -->|"MIME by magic bytes<br/>Size check (10MB)<br/>Filename sanitization"| PREPROCESS["ImagePreprocessingService"]
-    PREPROCESS -->|"Resize to 1200px<br/>Strip EXIF metadata<br/>PDF passthrough"| ANALYZE["BillAnalysisService"]
-    ANALYZE -->|"ChatClient + Groq API<br/>Timeout: 30s<br/>Retry: 3x exponential<br/>Structured output"| RESULT["BillAnalysisResult"]
-    RESULT --> STORE["BillResultStore<br/><i>ConcurrentHashMap</i>"]
+    UI["index.html<br/><i>Upload form</i>"] --> UPLOAD
+    UPLOAD["POST /api/bills/upload<br/><i>multipart/form-data</i>"] --> VALIDATE["FileValidationService.validateFile()"]
+    VALIDATE -->|"Returns detected MIME type<br/>MIME by magic bytes<br/>Size check (10MB)"| SANITIZE["FileValidationService.sanitizeFilename()"]
+    SANITIZE --> BRANCH{"PDF?"}
+    BRANCH -->|"yes"| PDF_CONVERT["PdfConversionService<br/>PDFBox → JPEG pages"]
+    BRANCH -->|"no"| PREPROCESS
+    PDF_CONVERT --> PREPROCESS["ImagePreprocessingService<br/>Resize to 1200px, strip EXIF"]
+    PREPROCESS --> ANALYZE["BillAnalysisService"]
+    ANALYZE -->|"ChatClient + Groq API<br/>Timeout: 30s<br/>Retry: 3x exponential<br/>Multi-image (≤5 pages)"| RESULT["BillAnalysisResult"]
+    RESULT --> STORE["InMemoryResultStore<br/><i>ConcurrentHashMap</i>"]
     STORE --> RESPONSE["BillAnalysisResponse<br/><i>201 Created</i>"]
 
     RETRIEVE["GET /api/bills/{id}"] --> STORE
     STORE -->|"found"| OK["200 OK"]
     STORE -->|"not found"| NOT_FOUND["404 Not Found"]
+
+    HEALTH["GET /api/health"] --> HEALTH_OK["200 OK<br/><i>Liveness probe</i>"]
 ```
 
 ---
@@ -96,6 +114,8 @@ graph TD
 |----------|--------|-------------|----------|
 | `/api/bills/upload` | POST | Upload bill file, trigger AI analysis | 201 Created |
 | `/api/bills/{id}` | GET | Retrieve analysis result by UUID | 200 OK / 404 |
+| `/api/health` | GET | Liveness probe (application running) | 200 OK |
+| `/` | GET | Upload form (static HTML) | 200 OK |
 
 ### Error Responses
 
@@ -111,12 +131,12 @@ All errors return a standardized `ErrorResponse`:
 
 | HTTP Code | Scenario |
 |-----------|----------|
-| 400 | Missing or empty file |
+| 400 | Missing or empty file, encrypted PDF, too many PDF pages |
 | 404 | Analysis result not found |
 | 413 | File exceeds 10MB limit |
-| 415 | Unsupported MIME type or format |
-| 422 | Image cannot be read or decoded |
-| 500 | Internal server error |
+| 415 | Unsupported MIME type |
+| 422 | Image cannot be read or decoded, PDF corrupted or empty |
+| 500 | Internal server error, PDF conversion failure |
 | 503 | Groq API unavailable (after retries) |
 
 ---
@@ -140,22 +160,24 @@ public record BillAnalysisResponse(
 
 ```java
 public record BillAnalysisResult(
-    String merchantName,
-    List<LineItem> items,
-    BigDecimal totalAmount,
-    String currency,
-    List<String> categoryTags       // nullable (LLM may not return)
+    @NotBlank String merchantName,
+    @NotEmpty @Valid List<LineItem> items,
+    @NotNull @PositiveOrZero BigDecimal totalAmount,
+    @NotBlank String currency,
+    List<PurchaseCategory> categoryTags  // nullable (LLM may not return)
 ) {}
 ```
+
+**PurchaseCategory** — enum with 10 values: `grocery`, `electronics`, `restaurant`, `pharmacy`, `clothing`, `home_and_garden`, `transport`, `entertainment`, `services`, `other`. Serializes as lowercase strings (`@JsonValue`), deserializes case-insensitively with fallback to `OTHER` (`@JsonCreator`).
 
 ### LineItem
 
 ```java
 public record LineItem(
-    String name,
-    @Positive BigDecimal quantity,
-    @PositiveOrZero BigDecimal unitPrice,
-    @PositiveOrZero BigDecimal totalPrice
+    @NotBlank String name,
+    @NotNull @Positive BigDecimal quantity,
+    @NotNull @PositiveOrZero BigDecimal unitPrice,
+    @NotNull @PositiveOrZero BigDecimal totalPrice
 ) {}
 ```
 
@@ -168,8 +190,8 @@ public record LineItem(
 | Property | Default Value | Description |
 |----------|--------------|-------------|
 | `spring.ai.openai.api-key` | `${GROQ_API_KEY}` | Groq API key (from env var) |
-| `spring.ai.openai.base-url` | `https://api.groq.com/openai/v1` | Groq endpoint |
-| `spring.ai.openai.chat.options.model` | `llama-3.2-11b-vision-preview` | Vision LLM model |
+| `spring.ai.openai.base-url` | `https://api.groq.com/openai` | Groq endpoint (Spring AI appends `/v1`) |
+| `spring.ai.openai.chat.options.model` | `meta-llama/llama-4-scout-17b-16e-instruct` | Vision LLM model |
 | `spring.ai.openai.chat.options.temperature` | `0.3` | Low temp for deterministic analysis |
 | `spring.ai.openai.chat.options.max-tokens` | `2048` | Response token limit |
 | `spring.http.client.connect-timeout` | `5s` | HTTP connect timeout |
@@ -179,6 +201,8 @@ public record LineItem(
 | `groq.api.retry.multiplier` | `2.0` | Exponential backoff multiplier |
 | `upload.max-file-size-bytes` | `10485760` (10MB) | App-level file size limit |
 | `upload.allowed-mime-types` | `image/jpeg,image/png,application/pdf` | Allowed file types |
+| `upload.pdf-render-dpi` | `150` | DPI for PDF page rendering |
+| `upload.pdf-max-pages` | `5` | Maximum PDF pages to process |
 | `spring.servlet.multipart.max-file-size` | `11MB` | Servlet multipart limit (above app limit) |
 
 ### Development Profile (`application-dev.properties`)
@@ -202,6 +226,7 @@ public record LineItem(
 | Build | Maven (wrapper) | 3.9.12 |
 | Linting | Checkstyle (Google Style) | 10.23.1 |
 | Validation | Jakarta Bean Validation | — |
+| PDF Processing | Apache PDFBox | 3.0.4 |
 | Storage | ConcurrentHashMap (in-memory) | — |
 
 For detailed technology decisions, see `ai/tech-stack.md` in the repository.
@@ -216,6 +241,6 @@ For detailed technology decisions, see `ai/tech-stack.md` in the repository.
 
 ---
 
-*Last updated: 2026-02-20*
+*Last updated: 2026-02-23*
 
 *Sources: `ai/tech-stack.md`, `ai/api-plan.md`, `ai/prd.md`, source code tree*
